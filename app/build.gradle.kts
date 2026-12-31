@@ -10,8 +10,18 @@ android {
         applicationId = "com.khata"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 1
+        versionName = "0.2"
+    }
+    signingConfigs {
+        getByName("debug") {
+            System.getenv("KEY_PASSWORD")?.takeIf { it.isNotEmpty() }?.let {
+                storeFile = rootProject.file("khata.p12")
+                storePassword = it
+                keyAlias = "khata"
+                keyPassword = it
+            }
+        }
     }
     buildFeatures { compose = true }
     compileOptions {
