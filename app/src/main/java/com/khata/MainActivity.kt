@@ -3,6 +3,11 @@ package com.khata
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import java.io.File
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import android.graphics.Bitmap
@@ -48,6 +53,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.attributes = window.attributes.apply { preferredRefreshRate = 144f }
         val root = File(filesDir, "notebooks").apply { mkdirs() }
         setContent {
             MaterialTheme {
@@ -79,19 +85,34 @@ fun Library(root: File, onOpen: (File) -> Unit) {
     var name by remember { mutableStateOf("") }
     var doomed by remember { mutableStateOf<File?>(null) }
     var version by remember { mutableIntStateOf(0) }
+    var dir by remember { mutableStateOf(root) }
+    var moving by remember { mutableStateOf<File?>(null) }
+    fun isFolder(f: File) = File(f, ".folder").exists()
+    if (dir != root) BackHandler { dir = root }
+    moving?.let { book ->
+        AlertDialog(onDismissRequest = { moving = null }, confirmButton = {}, text = {
+            Column {
+                (listOf(root) + root.listFiles().orEmpty().filter { isFolder(it) }).forEach { to ->
+                    TextButton({
+                        book.renameTo(File(to, book.name)); moving = null; version++
+                    }) { Text(if (to == root) "Home" else to.name) }
+                }
+            }
+        })
+    }
     fun clean() = name.trim().replace("/", "-").trimStart('.')
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
-            val dir = File(root, clean().ifEmpty { "PDF ${System.currentTimeMillis() / 1000}" })
-            if (!dir.exists()) runCatching {
-                dir.mkdirs()
-                val pdf = File(dir, "source.pdf")
+            val made = File(dir, clean().ifEmpty { "PDF ${System.currentTimeMillis() / 1000}" })
+            if (!made.exists()) runCatching {
+                made.mkdirs()
+                val pdf = File(made, "source.pdf")
                 context.contentResolver.openInputStream(uri)!!.use { i -> pdf.outputStream().use { i.copyTo(it) } }
                 PdfRenderer(ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)).use {
-                    for (n in 0 until it.pageCount) newPage(File(dir, "${n + 1}.bin"), n)
+                    for (n in 0 until it.pageCount) newPage(File(made, "${n + 1}.bin"), n)
                 }
-                onOpen(dir)
-            }.onFailure { dir.deleteRecursively() }
+                onOpen(made)
+            }.onFailure { made.deleteRecursively() }
         }
     }
     val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
@@ -120,24 +141,29 @@ fun Library(root: File, onOpen: (File) -> Unit) {
         }
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp).verticalScroll(rememberScrollState())) {
-        Text("My Notebooks", style = MaterialTheme.typography.headlineMedium)
+        Text(if (dir == root) "My Notebooks" else dir.name, style = MaterialTheme.typography.headlineMedium)
         OutlinedTextField(name, { name = it }, label = { Text("Notebook name (type to search)") })
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button({ if (clean().isNotEmpty()) onOpen(File(root, clean()).apply { mkdirs() }) }) { Text("Create") }
+            Button({ if (clean().isNotEmpty()) onOpen(File(dir, clean()).apply { mkdirs() }) }) { Text("Create") }
             OutlinedButton({ pick.launch(arrayOf("application/pdf")) }) { Text("Import PDF") }
         }
         Row {
+            if (dir != root) TextButton({ dir = root }) { Text("Home") }
+            else TextButton({
+                if (clean().isNotEmpty()) File(root, clean()).let { if (!it.exists()) { it.mkdirs(); File(it, ".folder").createNewFile(); name = ""; version++ } }
+            }) { Text("New folder") }
             TextButton({ backup.launch("khata-backup.zip") }) { Text("Backup all") }
             TextButton({ restore.launch(arrayOf("application/zip")) }) { Text("Restore") }
         }
         key(version) {
-            root.listFiles()?.filter { it.name.contains(name.trim(), true) }?.sortedBy { it.name }?.forEach { dir ->
-                Card({ onOpen(dir) }, Modifier.fillMaxWidth().padding(top = 12.dp)) {
+            dir.listFiles()?.filter { it.isDirectory }?.filter { it.name.contains(name.trim(), true) }?.sortedBy { it.name }?.forEach { item ->
+                Card({ if (isFolder(item)) { dir = item; name = "" } else onOpen(item) }, Modifier.fillMaxWidth().padding(top = 12.dp)) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(dir.name, Modifier.weight(1f))
+                        Text(if (isFolder(item)) "📁 ${item.name}" else item.name, Modifier.weight(1f))
+                        if (!isFolder(item)) TextButton({ moving = item }) { Text("Move") }
                         TextButton({
-                            if (doomed == dir) { dir.deleteRecursively(); version++ } else doomed = dir
-                        }) { Text(if (doomed == dir) "Sure?" else "Delete") }
+                            if (doomed == item) { item.deleteRecursively(); version++ } else doomed = item
+                        }) { Text(if (doomed == item) "Sure?" else "Delete") }
                     }
                 }
             }
@@ -214,6 +240,11 @@ fun Editor(book: File, onBack: () -> Unit) {
                 }
             })
     }
+    var tools by remember { mutableStateOf(true) }
+    var pen by remember { mutableStateOf(Pen.FOUNTAIN) }
+    var width by remember { mutableFloatStateOf(5f) }
+    var ink by remember { mutableLongStateOf(0xFF111111) }
+    fun paint(c: Long) { ink = c; page.setColor(c.toInt()) }
     var jumping by remember { mutableStateOf(false) }
     var fit by remember { mutableStateOf(false) }
     if (jumping) {
@@ -229,7 +260,7 @@ fun Editor(book: File, onBack: () -> Unit) {
     if (picking) ColorPicker({ picking = false }) { c ->
         saved = (listOf(c) + saved).distinct().take(8)
         prefs.edit().putString("colors", saved.joinToString(",")).apply()
-        page.setColor(c.toInt())
+        paint(c)
         picking = false
     }
 
@@ -261,6 +292,7 @@ fun Editor(book: File, onBack: () -> Unit) {
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onBack) { Text("Back") }
+            TextButton({ tools = !tools }) { Text(if (tools) "Hide tools" else "Show tools") }
             listOf("Pen", "Page", "Insert").forEach { FilterChip(tab == it, { tab = it }, { Text(it) }) }
             TextButton({ page.undo() }) { Text("Undo") }
             TextButton({ page.redo() }) { Text("Redo") }
@@ -270,21 +302,22 @@ fun Editor(book: File, onBack: () -> Unit) {
         }
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            when (tab) {
+            if (tools) when (tab) {
                 "Pen" -> {
-                    listOf(Tool.PEN, Tool.HIGHLIGHTER, Tool.ERASER, Tool.LASSO).forEach {
+                    Pen.entries.forEach {
+                        FilterChip(tool == Tool.PEN && pen == it, { pen = it; page.pen = it; use(Tool.PEN) }, { Text(it.label) })
+                    }
+                    listOf(Tool.HIGHLIGHTER, Tool.ERASER, Tool.LASSO).forEach {
                         FilterChip(tool == it, { use(it) }, { Text(it.name) })
                     }
                     listOf(0xFF111111, 0xFF1565C0, 0xFFC62828, 0xFF2E7D32, 0xFFFFD600, 0xFFFFFFFF).forEach {
-                        Dot(it) { page.setColor(it.toInt()) }
+                        Dot(it, ink == it) { paint(it) }
                     }
-                    saved.forEach { Dot(it) { page.setColor(it.toInt()) } }
+                    saved.forEach { Dot(it, ink == it) { paint(it) } }
                     TextButton({ picking = true }) { Text("+ Color") }
                     FilterChip(smooth, { smooth = !smooth; page.smooth = smooth }, { Text("Smooth") })
                     if (tool == Tool.LASSO) TextButton({ page.deleteSelection() }) { Text("Delete selected") }
-                    listOf("Thin" to 3f, "Medium" to 5f, "Thick" to 9f).forEach { (label, size) ->
-                        TextButton({ page.penSize = size }) { Text(label) }
-                    }
+                    Slider(width, { width = it; page.penSize = it }, Modifier.width(160.dp), valueRange = 2f..16f)
                 }
                 "Page" -> {
                     TextButton({ grid = true }) { Text("All pages") }
@@ -339,29 +372,40 @@ fun Editor(book: File, onBack: () -> Unit) {
 
 @Composable
 fun ColorPicker(onClose: () -> Unit, onPick: (Long) -> Unit) {
-    val hsv = remember { mutableStateListOf(200f, 0.8f, 0.8f) }
+    var hue by remember { mutableFloatStateOf(200f) }
+    var sat by remember { mutableFloatStateOf(0.8f) }
+    var value by remember { mutableFloatStateOf(0.9f) }
     var hex by remember { mutableStateOf("") }
     val typed = hex.removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)
     val color = typed?.let { 0xFF000000 or it }
-        ?: (android.graphics.Color.HSVToColor(hsv.toFloatArray()).toLong() and 0xFFFFFFFF)
+        ?: (android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value)).toLong() and 0xFFFFFFFF)
+    fun choose(at: Offset, w: Int, h: Int) {
+        hue = (at.x / w).coerceIn(0f, 1f) * 360f
+        sat = (at.y / h).coerceIn(0f, 1f)
+        hex = ""
+    }
     AlertDialog(
         onDismissRequest = onClose,
         confirmButton = { TextButton({ onPick(color) }) { Text("OK") } },
         dismissButton = { TextButton(onClose) { Text("Cancel") } },
         text = {
-            Column {
-                Box(Modifier.fillMaxWidth().height(48.dp).background(Color(color)))
-                listOf("Hue" to 360f, "Saturation" to 1f, "Brightness" to 1f).forEachIndexed { i, (label, max) ->
-                    Text(label)
-                    Slider(hsv[i], { hsv[i] = it; hex = "" }, valueRange = 0f..max)
-                }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Box(Modifier.fillMaxWidth().height(180.dp)
+                    .background(Brush.horizontalGradient((0..6).map { Color.hsv(it * 60f % 360f, 1f, 1f) }))
+                    .background(Brush.verticalGradient(listOf(Color.White, Color.Transparent)))
+                    .pointerInput(Unit) { detectTapGestures { choose(it, size.width, size.height) } }
+                    .pointerInput(Unit) { detectDragGestures { c, _ -> choose(c.position, size.width, size.height) } })
+                Text("Brightness")
+                Slider(value, { value = it; hex = "" })
+                Box(Modifier.fillMaxWidth().height(32.dp).background(Color(color)))
                 OutlinedTextField(hex, { hex = it }, label = { Text("Color code, e.g. #FF5722") })
             }
         })
 }
 
 @Composable
-fun Dot(color: Long, onClick: () -> Unit) {
-    Box(Modifier.size(28.dp).background(Color(color), CircleShape)
-        .border(1.dp, Color.Gray, CircleShape).clickable(onClick = onClick))
+fun Dot(color: Long, selected: Boolean = false, onClick: () -> Unit) {
+    Box(Modifier.size(if (selected) 34.dp else 28.dp).background(Color(color), CircleShape)
+        .border(if (selected) 4.dp else 1.dp, if (selected) Color(0xFF90CAF9) else Color.Gray, CircleShape)
+        .clickable(onClick = onClick))
 }
