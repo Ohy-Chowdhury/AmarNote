@@ -21,9 +21,24 @@ import androidx.ink.brush.Brush
 import androidx.ink.brush.StockBrushes
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
-import kotlin.math.hypot
+import kotlin.math.*
 
-enum class Tool { PEN, HIGHLIGHTER, ERASER, PHOTO }
+enum class Tool { PEN, HIGHLIGHTER, ERASER, LASSO, PHOTO }
+private data class P(val x: Float, val y: Float, val t: Long, val pr: Float, val tilt: Float, val turn: Float)
+
+private fun points(s: Stroke) = List(s.inputs.size) {
+    val p = s.inputs.get(it)
+    P(p.x, p.y, p.elapsedTimeMillis, p.pressure, p.tiltRadians, p.orientationRadians)
+}
+
+private fun build(brush: Brush, list: List<P>): Stroke {
+    val batch = MutableStrokeInputBatch()
+    list.forEach {
+        batch.add(InputToolType.STYLUS, it.x, it.y, it.t,
+            pressure = it.pr, tiltRadians = it.tilt, orientationRadians = it.turn)
+    }
+    return Stroke(brush, batch)
+}
 enum class Paper { BLANK, RULED, GRID }
 enum class Ratio(val label: String, val h: Float) {
     A4("A4", 1414f), TALL("3:4", 1333f), SQUARE("1:1", 1000f), WIDE("16:9", 562f)
@@ -44,6 +59,22 @@ fun loadBitmap(f: File): Bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createS
 
 class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinishedListener {
     var tool = Tool.PEN
+        set(v) { field = v; clearSelection() }
+    var smooth = true
+    private val held = mutableSetOf<InProgressStrokeId>()
+    private var stillX = 0f
+    private var stillY = 0f
+    private var stillSince = 0L
+    private var lasso = mutableListOf<PointF>()
+    private var selected = setOf<Stroke>()
+    private var moving = false
+    private var dx = 0f
+    private var dy = 0f
+    private var anchor = PointF()
+    private val mark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF1976D2.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+    }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1976D2.toInt() }
     var inkColor = 0xFF111111.toInt()
     var penSize = 5f
     var paper = Paper.RULED
@@ -92,6 +123,12 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
             canvas.save()
             canvas.concat(toView)
             drawPage(canvas, toView)
+            if (lasso.size > 1) lasso.zipWithNext { a, b -> canvas.drawLine(a.x, a.y, b.x, b.y, mark) }
+            bounds()?.let { canvas.drawRect(it, mark) }
+            picked?.takeIf { tool == Tool.PHOTO }?.let {
+                canvas.drawRect(it.box, mark)
+                corners(it.box).forEach { c -> canvas.drawCircle(c.x, c.y, 18f, dot) }
+            }
             canvas.restore()
         }
     }
@@ -115,8 +152,100 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
         strokes.forEach {
             val st = if (dark && it.brush.colorIntArgb == 0xFF111111.toInt())
                 it.copy(it.brush.copyWithColorIntArgb(colorIntArgb = -1)) else it
-            renderer.draw(canvas, st, matrix)
+            if (it in selected) {
+                canvas.save()
+                canvas.translate(dx, dy)
+                renderer.draw(canvas, st, Matrix(matrix).apply { preTranslate(dx, dy) })
+                canvas.restore()
+            } else renderer.draw(canvas, st, matrix)
         }
+    }
+
+    private fun corners(r: RectF) =
+        listOf(PointF(r.left, r.top), PointF(r.right, r.top), PointF(r.right, r.bottom), PointF(r.left, r.bottom))
+
+    private fun bounds(): RectF? {
+        if (selected.isEmpty()) return null
+        val all = selected.flatMap { points(it) }
+        return RectF(all.minOf { it.x }, all.minOf { it.y }, all.maxOf { it.x }, all.maxOf { it.y })
+            .apply { offset(dx, dy); inset(-12f, -12f) }
+    }
+
+    private fun inside(x: Float, y: Float): Boolean {
+        var hit = false
+        var j = lasso.lastIndex
+        for (i in lasso.indices) {
+            val a = lasso[i]
+            val b = lasso[j]
+            if ((a.y > y) != (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) hit = !hit
+            j = i
+        }
+        return hit
+    }
+
+    fun clearSelection() { selected = emptySet(); lasso.clear(); dx = 0f; dy = 0f; dry.invalidate() }
+
+    private fun replaceSelected(change: (Stroke) -> Stroke?) {
+        if (selected.isEmpty()) return
+        commit(strokes)
+        val next = mutableSetOf<Stroke>()
+        strokes = strokes.mapNotNull { s -> if (s in selected) change(s)?.also { next.add(it) } else s }
+        selected = next
+        dry.invalidate(); save()
+    }
+
+    fun deleteSelection() = replaceSelected { null }
+
+    fun setColor(c: Int) {
+        inkColor = c
+        replaceSelected {
+            val alpha = it.brush.colorIntArgb and 0xFF000000.toInt()
+            it.copy(it.brush.copyWithColorIntArgb(colorIntArgb = (c and 0xFFFFFF) or alpha))
+        }
+    }
+
+    private fun refine(s: Stroke, hold: Boolean): Stroke {
+        var p = points(s)
+        if (p.size < 3) return s
+        val a = p.first()
+        val b = p.last()
+        val path = p.zipWithNext { m, n -> hypot(n.x - m.x, n.y - m.y) }.sum()
+        val len = hypot(b.x - a.x, b.y - a.y)
+        val off = p.maxOf { abs((b.x - a.x) * (a.y - it.y) - (a.x - it.x) * (b.y - a.y)) / maxOf(len, 1f) }
+        val high = s.brush.colorIntArgb ushr 24 != 0xFF
+        val pressure = p.map { it.pr }.average().toFloat()
+        fun shape(n: Int, at: (Float) -> Pair<Float, Float>) = build(s.brush, List(n + 1) {
+            val (x, y) = at(it.toFloat() / n)
+            P(x, y, it * 8L, pressure, a.tilt, a.turn)
+        })
+        if (len > 60 && ((high && off < maxOf(14f, len * 0.08f)) || (hold && off < len * 0.1f))) {
+            var x1 = a.x
+            var y1 = a.y
+            var x2 = b.x
+            var y2 = b.y
+            if (abs(y2 - y1) < abs(x2 - x1) * 0.1f) { y1 = (y1 + y2) / 2; y2 = y1 }
+            if (abs(x2 - x1) < abs(y2 - y1) * 0.1f) { x1 = (x1 + x2) / 2; x2 = x1 }
+            return shape(40) { Pair(x1 + (x2 - x1) * it, y1 + (y2 - y1) * it) }
+        }
+        if (hold && path > 120 && len < path * 0.2f) {
+            val l = p.minOf { it.x }
+            val r = p.maxOf { it.x }
+            val t = p.minOf { it.y }
+            val u = p.maxOf { it.y }
+            return shape(90) {
+                val angle = it * 2 * PI.toFloat()
+                Pair((l + r) / 2 + (r - l) / 2 * cos(angle), (t + u) / 2 + (u - t) / 2 * sin(angle))
+            }
+        }
+        if (!smooth || high) return s
+        repeat(3) {
+            p = p.mapIndexed { i, c ->
+                if (i == 0 || i == p.lastIndex) c else c.copy(
+                    x = (p[i - 1].x + 2 * c.x + p[i + 1].x) / 4,
+                    y = (p[i - 1].y + 2 * c.y + p[i + 1].y) / 4)
+            }
+        }
+        return build(s.brush, p)
     }
 
     fun export(canvas: Canvas) = drawPage(canvas, Matrix())
@@ -173,7 +302,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     fun open(f: File) {
         file = null
-        strokes = emptyList(); undo.clear(); redo.clear()
+        clearSelection(); strokes = emptyList(); undo.clear(); redo.clear()
         paper = Paper.RULED; pageColor = -1; ratio = Ratio.A4
         pdfIndex = -1; bg = null; pics = mutableListOf(); picked = null; panY = 0f
         if (f.exists()) DataInputStream(AtomicFile(f).openRead().buffered()).use { d ->
@@ -242,12 +371,12 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     fun undo() {
         val previous = undo.removeLastOrNull() ?: return
-        redo.addLast(strokes); strokes = previous; dry.invalidate(); save()
+        redo.addLast(strokes); strokes = previous; clearSelection(); save()
     }
 
     fun redo() {
         val next = redo.removeLastOrNull() ?: return
-        undo.addLast(strokes); strokes = next; dry.invalidate(); save()
+        undo.addLast(strokes); strokes = next; clearSelection(); save()
     }
 
     private fun brush() = if (tool == Tool.HIGHLIGHTER)
@@ -276,13 +405,25 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
                 toPage.mapPoints(at)
                 if (at[0] !in 0f..W || at[1] !in 0f..pageH) return true
                 if (tool == Tool.PHOTO) {
-                    picked = pics.lastOrNull { it.box.contains(at[0], at[1]) }
-                    resizing = picked?.let { at[0] > it.box.right - 80 && at[1] > it.box.bottom - 80 } == true
+                    val corner = picked?.let { p -> corners(p.box).indexOfFirst { hypot(it.x - at[0], it.y - at[1]) < 50f } } ?: -1
+                    resizing = corner >= 0
+                    if (resizing) anchor = corners(picked!!.box)[(corner + 2) % 4]
+                    else picked = pics.lastOrNull { it.box.contains(at[0], at[1]) }
+                    dry.invalidate()
                     pointer = e.getPointerId(i); lastX = at[0]; lastY = at[1]
+                    erasing = false
                     return true
                 }
                 requestUnbufferedDispatch(e)
                 pointer = e.getPointerId(i)
+                if (tool == Tool.LASSO && type != MotionEvent.TOOL_TYPE_ERASER) {
+                    pointer = e.getPointerId(i); lastX = at[0]; lastY = at[1]
+                    erasing = false
+                    moving = bounds()?.contains(at[0], at[1]) == true
+                    if (!moving) { clearSelection(); lasso.add(PointF(at[0], at[1])) }
+                    return true
+                }
+                stillX = e.getX(i); stillY = e.getY(i); stillSince = e.eventTime
                 erasing = tool == Tool.ERASER || type == MotionEvent.TOOL_TYPE_ERASER
                 if (erasing) { beforeErase = strokes; erase(at[0], at[1]) }
                 else current = wet.startStroke(e, pointer, brush(), toPage)
@@ -291,14 +432,27 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
                 val at = e.findPointerIndex(pointer)
                 if (pointer == -1) finger(e)
                 if (at < 0) return true
+                if (tool == Tool.LASSO && !erasing) {
+                    val pt = floatArrayOf(e.getX(at), e.getY(at))
+                    toPage.mapPoints(pt)
+                    if (moving) { dx = pt[0] - lastX; dy = pt[1] - lastY }
+                    else lasso.add(PointF(pt[0], pt[1]))
+                    dry.invalidate()
+                    return true
+                }
+                if (hypot(e.getX(at) - stillX, e.getY(at) - stillY) > 12f) {
+                    stillX = e.getX(at); stillY = e.getY(at); stillSince = e.eventTime
+                }
                 if (tool == Tool.PHOTO) {
                     val pt = floatArrayOf(e.getX(at), e.getY(at))
                     toPage.mapPoints(pt)
                     picked?.let {
                         if (resizing) {
-                            val wide = maxOf(100f, pt[0] - it.box.left)
-                            it.box.right = it.box.left + wide
-                            it.box.bottom = it.box.top + wide * it.bmp.height / it.bmp.width
+                            val wide = maxOf(100f, abs(pt[0] - anchor.x))
+                            val tall = wide * it.bmp.height / it.bmp.width
+                            val left = if (pt[0] < anchor.x) anchor.x - wide else anchor.x
+                            val top = if (pt[1] < anchor.y) anchor.y - tall else anchor.y
+                            it.box.set(left, top, left + wide, top + tall)
                         } else it.box.offset(pt[0] - lastX, pt[1] - lastY)
                     }
                     lastX = pt[0]; lastY = pt[1]
@@ -315,8 +469,23 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
                 if (e.actionMasked != MotionEvent.ACTION_CANCEL && e.getPointerId(i) != pointer) return true
                 val cancelled = e.actionMasked == MotionEvent.ACTION_CANCEL || (e.flags and MotionEvent.FLAG_CANCELED) != 0
+                if (tool == Tool.LASSO && !erasing) {
+                    if (moving) {
+                        val mx = dx
+                        val my = dy
+                        dx = 0f; dy = 0f
+                        replaceSelected { s -> build(s.brush, points(s).map { it.copy(x = it.x + mx, y = it.y + my) }) }
+                    } else {
+                        selected = strokes.filter { s -> points(s).let { all -> all.count { inside(it.x, it.y) } > all.size / 2 } }.toSet()
+                        lasso.clear()
+                    }
+                    pointer = -1
+                    dry.invalidate()
+                    return true
+                }
                 if (erasing) { if (strokes.size != beforeErase.size) { commit(beforeErase); save() } }
                 else current?.let {
+                    if (e.eventTime - stillSince > 500) held.add(it)
                     if (cancelled) wet.cancelStroke(it, e) else wet.finishStroke(e, pointer, it)
                 }
                 current = null
@@ -340,7 +509,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
         commit(this.strokes)
-        this.strokes = this.strokes + strokes.values
+        this.strokes = this.strokes + strokes.map { (id, s) -> refine(s, held.remove(id)) }
         dry.invalidate()
         save()
         wet.removeFinishedStrokes(strokes.keys)

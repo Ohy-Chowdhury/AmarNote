@@ -118,6 +118,18 @@ fun Editor(book: File, onBack: () -> Unit) {
     var sure by remember { mutableStateOf(false) }
     LaunchedEffect(number, version) { page.open(at(number)); sure = false }
     fun use(t: Tool) { tool = t; page.tool = t }
+    val prefs = remember { context.getSharedPreferences("khata", 0) }
+    var saved by remember {
+        mutableStateOf(prefs.getString("colors", "")!!.split(",").mapNotNull { it.toLongOrNull() })
+    }
+    var picking by remember { mutableStateOf(false) }
+    var smooth by remember { mutableStateOf(true) }
+    if (picking) ColorPicker({ picking = false }) { c ->
+        saved = (listOf(c) + saved).distinct().take(8)
+        prefs.edit().putString("colors", saved.joinToString(",")).apply()
+        page.setColor(c.toInt())
+        picking = false
+    }
 
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) runCatching {
@@ -160,12 +172,16 @@ fun Editor(book: File, onBack: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             when (tab) {
                 "Pen" -> {
-                    listOf(Tool.PEN, Tool.HIGHLIGHTER, Tool.ERASER).forEach {
+                    listOf(Tool.PEN, Tool.HIGHLIGHTER, Tool.ERASER, Tool.LASSO).forEach {
                         FilterChip(tool == it, { use(it) }, { Text(it.name) })
                     }
                     listOf(0xFF111111, 0xFF1565C0, 0xFFC62828, 0xFF2E7D32, 0xFFFFD600, 0xFFFFFFFF).forEach {
-                        Dot(it) { page.inkColor = it.toInt() }
+                        Dot(it) { page.setColor(it.toInt()) }
                     }
+                    saved.forEach { Dot(it) { page.setColor(it.toInt()) } }
+                    TextButton({ picking = true }) { Text("+ Color") }
+                    FilterChip(smooth, { smooth = !smooth; page.smooth = smooth }, { Text("Smooth") })
+                    if (tool == Tool.LASSO) TextButton({ page.deleteSelection() }) { Text("Delete selected") }
                     listOf("Thin" to 3f, "Medium" to 5f, "Thick" to 9f).forEach { (label, size) ->
                         TextButton({ page.penSize = size }) { Text(label) }
                     }
@@ -189,6 +205,17 @@ fun Editor(book: File, onBack: () -> Unit) {
                             }
                         }
                     }) { Text(if (sure) "Sure delete?" else "Delete page") }
+                    listOf("Move page left" to -1, "Move page right" to 1).forEach { (label, step) ->
+                        TextButton({
+                            val to = number + step
+                            if (to in 1..count) {
+                                page.detach()
+                                val temp = File(book, "swap")
+                                at(number).renameTo(temp); at(to).renameTo(at(number)); temp.renameTo(at(to))
+                                number = to; version++
+                            }
+                        }) { Text(label) }
+                    }
                     Paper.entries.forEach { TextButton({ page.paper = it }) { Text(it.name) } }
                     Ratio.entries.forEach { TextButton({ page.ratio = it }) { Text(it.label) } }
                     listOf(0xFFFFFFFF, 0xFFFFF8E1, 0xFFE8F5E9, 0xFFE3F2FD, 0xFF000000).forEach {
@@ -205,6 +232,29 @@ fun Editor(book: File, onBack: () -> Unit) {
         }
         AndroidView({ page }, Modifier.fillMaxSize().clipToBounds())
     }
+}
+
+@Composable
+fun ColorPicker(onClose: () -> Unit, onPick: (Long) -> Unit) {
+    val hsv = remember { mutableStateListOf(200f, 0.8f, 0.8f) }
+    var hex by remember { mutableStateOf("") }
+    val typed = hex.removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)
+    val color = typed?.let { 0xFF000000 or it }
+        ?: (android.graphics.Color.HSVToColor(hsv.toFloatArray()).toLong() and 0xFFFFFFFF)
+    AlertDialog(
+        onDismissRequest = onClose,
+        confirmButton = { TextButton({ onPick(color) }) { Text("OK") } },
+        dismissButton = { TextButton(onClose) { Text("Cancel") } },
+        text = {
+            Column {
+                Box(Modifier.fillMaxWidth().height(48.dp).background(Color(color)))
+                listOf("Color" to 360f, "Gaarho" to 1f, "Ujjol" to 1f).forEachIndexed { i, (label, max) ->
+                    Text(label)
+                    Slider(hsv[i], { hsv[i] = it; hex = "" }, valueRange = 0f..max)
+                }
+                OutlinedTextField(hex, { hex = it }, label = { Text("Color code, e.g. #FF5722") })
+            }
+        })
 }
 
 @Composable
