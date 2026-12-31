@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.view.ScaleGestureDetector
 import android.view.MotionEvent
 import android.view.View
+import androidx.input.motionprediction.MotionEventPredictor
 import android.widget.FrameLayout
 import androidx.ink.authoring.InProgressStrokeId
 import androidx.ink.authoring.InProgressStrokesFinishedListener
@@ -22,6 +23,17 @@ import androidx.ink.brush.StockBrushes
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import kotlin.math.*
+
+enum class Pen(val label: String, val alpha: Int, val scale: Float) {
+    FOUNTAIN("Fountain pen", 0xFF, 1f), BALL("Ball pen", 0xFE, 1f),
+    BRUSH("Brush pen", 0xFF, 2.4f), PENCIL("Pencil", 0xB0, 0.7f)
+}
+private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
+private fun family(color: Int) = when (color ushr 24) {
+    0xFF -> StockBrushes.pressurePen()
+    0xFE, 0xB0 -> StockBrushes.marker()
+    else -> StockBrushes.highlighter()
+}
 
 enum class Tool { PEN, HIGHLIGHTER, ERASER, LASSO, PHOTO }
 private data class P(val x: Float, val y: Float, val t: Long, val pr: Float, val tilt: Float, val turn: Float)
@@ -88,6 +100,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
     var tool = Tool.PEN
         set(v) { field = v; clearSelection() }
     var smooth = true
+    var pen = Pen.FOUNTAIN
     private val held = mutableSetOf<InProgressStrokeId>()
     private var stillX = 0f
     private var stillY = 0f
@@ -177,8 +190,8 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
         pics.forEach { canvas.drawBitmap(it.bmp, null, it.box, null) }
         val dark = back == null && Color.luminance(pageColor) < 0.2f
         strokes.forEach {
-            val st = if (dark && it.brush.colorIntArgb == 0xFF111111.toInt())
-                it.copy(it.brush.copyWithColorIntArgb(colorIntArgb = -1)) else it
+            val st = if (dark && it.brush.colorIntArgb ushr 24 != 0x55 && it.brush.colorIntArgb and 0xFFFFFF == 0x111111)
+                it.copy(it.brush.copyWithColorIntArgb(colorIntArgb = it.brush.colorIntArgb or 0xFFFFFF)) else it
             if (it in selected) {
                 canvas.save()
                 canvas.translate(dx, dy)
@@ -239,7 +252,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
         val path = p.zipWithNext { m, n -> hypot(n.x - m.x, n.y - m.y) }.sum()
         val len = hypot(b.x - a.x, b.y - a.y)
         val off = p.maxOf { abs((b.x - a.x) * (a.y - it.y) - (a.x - it.x) * (b.y - a.y)) / maxOf(len, 1f) }
-        val high = s.brush.colorIntArgb ushr 24 != 0xFF
+        val high = s.brush.colorIntArgb ushr 24 == 0x55
         val pressure = p.map { it.pr }.average().toFloat()
         fun shape(n: Int, at: (Float) -> Pair<Float, Float>) = build(s.brush, List(n + 1) {
             val (x, y) = at(it.toFloat() / n)
@@ -298,7 +311,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     fun export(canvas: Canvas) = drawPage(canvas, Matrix())
 
-    fun detach() { file = null }
+    fun detach() { file = null; flush() }
 
     fun addPhoto(name: String, wide: Float = 500f) {
         val bmp = loadBitmap(File(file?.parentFile, name))
@@ -321,6 +334,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     private val wet = InProgressStrokesView(context)
     private var pointer = -1
+    private val predictor = MotionEventPredictor.newInstance(this)
     private var current: InProgressStrokeId? = null
     private var erasing = false
     private var beforeErase = listOf<Stroke>()
@@ -331,6 +345,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
         addView(dry)
         addView(wet)
         wet.addFinishedStrokesListener(this)
+        wet.eagerInit()
     }
 
     private fun commit(old: List<Stroke>) { undo.addLast(old); redo.clear() }
@@ -351,6 +366,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) = layoutPage()
 
     fun open(f: File) {
+        flush()
         file = null
         clearSelection(); strokes = emptyList(); undo.clear(); redo.clear()
         paper = Paper.RULED; pageColor = -1; ratio = Ratio.A4
@@ -376,8 +392,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
                     batch.add(InputToolType.STYLUS, x, y, t,
                         pressure = pressure, tiltRadians = tilt, orientationRadians = turn)
                 }
-                val family = if (color ushr 24 != 0xFF) StockBrushes.highlighter() else StockBrushes.pressurePen()
-                Stroke(Brush.createWithColorIntArgb(family, color, size, 0.1f), batch)
+                Stroke(Brush.createWithColorIntArgb(family(color), color, size, 0.1f), batch)
             }
             if (v2) repeat(d.readInt()) {
                 val name = d.readUTF()
@@ -391,31 +406,37 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
         layoutPage()
     }
 
+    private fun flush() { io.submit {}.get() }
+
     private fun save() {
         val atomic = AtomicFile(file ?: return)
-        val out = atomic.startWrite()
-        try {
-            val d = DataOutputStream(out.buffered())
-            d.writeInt(-2); d.writeInt(pdfIndex); d.writeInt(paper.ordinal); d.writeInt(pageColor); d.writeInt(ratio.ordinal)
-            d.writeInt(strokes.size)
-            strokes.forEach { s ->
-                d.writeInt(s.brush.colorIntArgb); d.writeFloat(s.brush.size)
-                d.writeInt(s.inputs.size)
-                for (i in 0 until s.inputs.size) {
-                    val p = s.inputs.get(i)
-                    d.writeFloat(p.x); d.writeFloat(p.y); d.writeLong(p.elapsedTimeMillis)
-                    d.writeFloat(p.pressure); d.writeFloat(p.tiltRadians); d.writeFloat(p.orientationRadians)
+        val ints = listOf(-2, pdfIndex, paper.ordinal, pageColor, ratio.ordinal)
+        val ink = strokes
+        val photos = pics.map { it.name to RectF(it.box) }
+        io.execute {
+            val out = atomic.startWrite()
+            try {
+                val d = DataOutputStream(out.buffered())
+                ints.forEach(d::writeInt)
+                d.writeInt(ink.size)
+                ink.forEach { s ->
+                    d.writeInt(s.brush.colorIntArgb); d.writeFloat(s.brush.size)
+                    d.writeInt(s.inputs.size)
+                    points(s).forEach { p ->
+                        d.writeFloat(p.x); d.writeFloat(p.y); d.writeLong(p.t)
+                        d.writeFloat(p.pr); d.writeFloat(p.tilt); d.writeFloat(p.turn)
+                    }
                 }
+                d.writeInt(photos.size)
+                photos.forEach { (name, box) ->
+                    d.writeUTF(name)
+                    listOf(box.left, box.top, box.right, box.bottom).forEach(d::writeFloat)
+                }
+                d.flush()
+                atomic.finishWrite(out)
+            } catch (e: Exception) {
+                atomic.failWrite(out)
             }
-            d.writeInt(pics.size)
-            pics.forEach {
-                d.writeUTF(it.name)
-                listOf(it.box.left, it.box.top, it.box.right, it.box.bottom).forEach(d::writeFloat)
-            }
-            d.flush()
-            atomic.finishWrite(out)
-        } catch (e: Exception) {
-            atomic.failWrite(out)
         }
     }
 
@@ -431,7 +452,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     private fun brush() = if (tool == Tool.HIGHLIGHTER)
         Brush.createWithColorIntArgb(StockBrushes.highlighter(), (inkColor and 0xFFFFFF) or 0x55000000, penSize * 6, 0.1f)
-    else Brush.createWithColorIntArgb(StockBrushes.pressurePen(), inkColor, penSize, 0.1f)
+    else ((inkColor and 0xFFFFFF) or (pen.alpha shl 24)).let { Brush.createWithColorIntArgb(family(it), it, penSize * pen.scale, 0.1f) }
 
     private fun erase(x: Float, y: Float) {
         strokes = strokes.filterNot { s ->
@@ -443,6 +464,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
     override fun onInterceptTouchEvent(e: MotionEvent) = true
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        predictor.record(e)
         val i = e.actionIndex
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -514,7 +536,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
                     toPage.mapPoints(pt)
                     erase(pt[0], pt[1])
                 }
-                else current?.let { wet.addToStroke(e, pointer, it) }
+                else current?.let { wet.addToStroke(e, pointer, it, predictor.predict()) }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
                 if (e.actionMasked != MotionEvent.ACTION_CANCEL && e.getPointerId(i) != pointer) return true
