@@ -31,6 +31,31 @@ private fun points(s: Stroke) = List(s.inputs.size) {
     P(p.x, p.y, p.elapsedTimeMillis, p.pressure, p.tiltRadians, p.orientationRadians)
 }
 
+private fun away(p: PointF, a: PointF, b: PointF): Float {
+    val len = hypot(b.x - a.x, b.y - a.y)
+    return if (len < 1f) hypot(p.x - a.x, p.y - a.y)
+    else abs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / len
+}
+
+private fun simplify(p: List<PointF>, eps: Float): List<PointF> {
+    if (p.size < 3) return p
+    val far = (1 until p.lastIndex).maxBy { away(p[it], p.first(), p.last()) }
+    if (away(p[far], p.first(), p.last()) < eps) return listOf(p.first(), p.last())
+    return simplify(p.subList(0, far + 1), eps).dropLast(1) + simplify(p.subList(far, p.size), eps)
+}
+
+private fun vertices(p: List<PointF>, eps: Float): List<PointF> {
+    val far = p.indices.maxBy { hypot(p[it].x - p[0].x, p[it].y - p[0].y) }
+    if (far == 0) return emptyList()
+    val v = (simplify(p.subList(0, far + 1), eps).dropLast(1) +
+        simplify(p.subList(far, p.size) + p[0], eps).dropLast(1)).toMutableList()
+    var i = 0
+    while (v.size > 3 && i < v.size) {
+        if (away(v[i], v[(i + v.size - 1) % v.size], v[(i + 1) % v.size]) < eps) v.removeAt(i) else i++
+    }
+    return v
+}
+
 private fun build(brush: Brush, list: List<P>): Stroke {
     val batch = MutableStrokeInputBatch()
     list.forEach {
@@ -232,9 +257,30 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
             val r = p.maxOf { it.x }
             val t = p.minOf { it.y }
             val u = p.maxOf { it.y }
+            val cx = (l + r) / 2
+            val cy = (t + u) / 2
+            val rx = maxOf((r - l) / 2, 1f)
+            val ry = maxOf((u - t) / 2, 1f)
+            val error = p.map { abs(hypot((it.x - cx) / rx, (it.y - cy) / ry) - 1f) }.average()
+            var v = if (error < 0.07) emptyList() else vertices(p.map { PointF(it.x, it.y) }, hypot(r - l, u - t) * 0.07f)
+            if (v.size in 3..6) {
+                val flat = v.indices.all {
+                    val m = v[it]
+                    val n = v[(it + 1) % v.size]
+                    abs(m.x - n.x) < abs(m.y - n.y) * 0.25f || abs(m.y - n.y) < abs(m.x - n.x) * 0.25f
+                }
+                if (v.size == 4 && flat) v = listOf(PointF(l, t), PointF(r, t), PointF(r, u), PointF(l, u))
+                return shape(v.size * 30) {
+                    val f = minOf(it * v.size, v.size - 0.001f)
+                    val m = v[f.toInt()]
+                    val n = v[(f.toInt() + 1) % v.size]
+                    val k = f - f.toInt()
+                    Pair(m.x + (n.x - m.x) * k, m.y + (n.y - m.y) * k)
+                }
+            }
             return shape(90) {
                 val angle = it * 2 * PI.toFloat()
-                Pair((l + r) / 2 + (r - l) / 2 * cos(angle), (t + u) / 2 + (u - t) / 2 * sin(angle))
+                Pair(cx + rx * cos(angle), cy + ry * sin(angle))
             }
         }
         if (!smooth || high) return s
@@ -252,9 +298,9 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     fun detach() { file = null }
 
-    fun addPhoto(name: String) {
+    fun addPhoto(name: String, wide: Float = 500f) {
         val bmp = loadBitmap(File(file?.parentFile, name))
-        pics.add(Pic(name, bmp, RectF(100f, 100f, 600f, 100f + 500f * bmp.height / bmp.width)))
+        pics.add(Pic(name, bmp, RectF(100f, 100f, 100f + wide, 100f + wide * bmp.height / bmp.width)))
         picked = pics.last()
         dry.invalidate(); save()
     }

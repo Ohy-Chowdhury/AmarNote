@@ -3,6 +3,16 @@ package com.khata
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import java.io.File
+import android.graphics.Bitmap
+import android.text.StaticLayout
+import android.text.TextPaint
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -82,6 +92,31 @@ fun Library(root: File, onOpen: (File) -> Unit) {
             }.onFailure { dir.deleteRecursively() }
         }
     }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
+        if (uri != null) runCatching {
+            ZipOutputStream(context.contentResolver.openOutputStream(uri)!!).use { zip ->
+                root.walk().filter { it.isFile }.forEach { f ->
+                    zip.putNextEntry(ZipEntry(f.relativeTo(root).path))
+                    f.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+            }
+        }
+    }
+    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) runCatching {
+            ZipInputStream(context.contentResolver.openInputStream(uri)!!).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val f = File(root, entry.name)
+                    if (!f.canonicalPath.startsWith(root.canonicalPath + "/")) continue
+                    f.parentFile!!.mkdirs()
+                    f.outputStream().use { zip.copyTo(it) }
+                }
+            }
+            version++
+        }
+    }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp).verticalScroll(rememberScrollState())) {
         Text("My Notebooks", style = MaterialTheme.typography.headlineMedium)
         OutlinedTextField(name, { name = it }, label = { Text("Notun notebook er naam") })
@@ -89,8 +124,12 @@ fun Library(root: File, onOpen: (File) -> Unit) {
             Button({ if (clean().isNotEmpty()) onOpen(File(root, clean()).apply { mkdirs() }) }) { Text("Create") }
             OutlinedButton({ pick.launch(arrayOf("application/pdf")) }) { Text("Import PDF") }
         }
+        Row {
+            TextButton({ backup.launch("khata-backup.zip") }) { Text("Backup all") }
+            TextButton({ restore.launch(arrayOf("application/zip")) }) { Text("Restore") }
+        }
         key(version) {
-            root.listFiles()?.sortedBy { it.name }?.forEach { dir ->
+            root.listFiles()?.filter { it.name.contains(name.trim(), true) }?.sortedBy { it.name }?.forEach { dir ->
                 Card({ onOpen(dir) }, Modifier.fillMaxWidth().padding(top = 12.dp)) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(dir.name, Modifier.weight(1f))
@@ -124,6 +163,54 @@ fun Editor(book: File, onBack: () -> Unit) {
     }
     var picking by remember { mutableStateOf(false) }
     var smooth by remember { mutableStateOf(true) }
+    var typing by remember { mutableStateOf(false) }
+    var grid by remember { mutableStateOf(false) }
+    if (typing) {
+        var text by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { typing = false },
+            text = { OutlinedTextField(text, { text = it }, label = { Text("Likho") }) },
+            confirmButton = { TextButton({
+                if (text.isNotBlank()) {
+                    val paint = TextPaint(1).apply { textSize = 80f; color = page.inkColor }
+                    val wide = text.lines().maxOf { paint.measureText(it) }.toInt().coerceIn(1, 1600) + 4
+                    val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, wide).build()
+                    val bmp = Bitmap.createBitmap(wide, layout.height, Bitmap.Config.ARGB_8888)
+                    layout.draw(android.graphics.Canvas(bmp))
+                    val img = File(book, "img_${System.currentTimeMillis()}")
+                    img.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    page.addPhoto(img.name, minOf(800f, wide / 2f))
+                    use(Tool.PHOTO)
+                }
+                typing = false
+            }) { Text("Add") } })
+    }
+    if (grid) {
+        val sheet = remember { PageView(context) }
+        AlertDialog(
+            onDismissRequest = { grid = false },
+            confirmButton = { TextButton({ grid = false }) { Text("Close") } },
+            text = {
+                LazyVerticalGrid(GridCells.Adaptive(100.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(count) { i ->
+                        val thumb = remember {
+                            sheet.open(at(i + 1))
+                            val bmp = Bitmap.createBitmap(250, (sheet.pageH / 4).toInt(), Bitmap.Config.ARGB_8888)
+                            val canvas = android.graphics.Canvas(bmp)
+                            canvas.scale(0.25f, 0.25f)
+                            sheet.export(canvas)
+                            sheet.detach()
+                            bmp.asImageBitmap()
+                        }
+                        Column(Modifier.clickable { number = i + 1; grid = false }) {
+                            Image(thumb, null, Modifier.fillMaxWidth().border(1.dp, Color.Gray))
+                            Text("${i + 1}")
+                        }
+                    }
+                }
+            })
+    }
     if (picking) ColorPicker({ picking = false }) { c ->
         saved = (listOf(c) + saved).distinct().take(8)
         prefs.edit().putString("colors", saved.joinToString(",")).apply()
@@ -187,6 +274,7 @@ fun Editor(book: File, onBack: () -> Unit) {
                     }
                 }
                 "Page" -> {
+                    TextButton({ grid = true }) { Text("All pages") }
                     TextButton({
                         for (n in count downTo number + 1) at(n).renameTo(at(n + 1))
                         newPage(at(number + 1), -1)
@@ -224,6 +312,7 @@ fun Editor(book: File, onBack: () -> Unit) {
                 }
                 else -> {
                     TextButton({ photo.launch("image/*") }) { Text("Add photo") }
+                    TextButton({ typing = true }) { Text("Add text") }
                     FilterChip(tool == Tool.PHOTO, { use(Tool.PHOTO) }, { Text("Move/Resize") })
                     TextButton({ page.removePhoto() }) { Text("Remove photo") }
                     TextButton({ export.launch("${book.name}.pdf") }) { Text("Export PDF") }
