@@ -3,6 +3,8 @@ package com.khata
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import java.io.File
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import android.graphics.Bitmap
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -119,7 +121,7 @@ fun Library(root: File, onOpen: (File) -> Unit) {
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp).verticalScroll(rememberScrollState())) {
         Text("My Notebooks", style = MaterialTheme.typography.headlineMedium)
-        OutlinedTextField(name, { name = it }, label = { Text("Notun notebook er naam") })
+        OutlinedTextField(name, { name = it }, label = { Text("Notebook name (type to search)") })
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button({ if (clean().isNotEmpty()) onOpen(File(root, clean()).apply { mkdirs() }) }) { Text("Create") }
             OutlinedButton({ pick.launch(arrayOf("application/pdf")) }) { Text("Import PDF") }
@@ -143,6 +145,7 @@ fun Library(root: File, onOpen: (File) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Editor(book: File, onBack: () -> Unit) {
     val context = LocalContext.current
@@ -169,7 +172,7 @@ fun Editor(book: File, onBack: () -> Unit) {
         var text by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { typing = false },
-            text = { OutlinedTextField(text, { text = it }, label = { Text("Likho") }) },
+            text = { OutlinedTextField(text, { text = it }, label = { Text("Type your text") }) },
             confirmButton = { TextButton({
                 if (text.isNotBlank()) {
                     val paint = TextPaint(1).apply { textSize = 80f; color = page.inkColor }
@@ -211,6 +214,18 @@ fun Editor(book: File, onBack: () -> Unit) {
                 }
             })
     }
+    var jumping by remember { mutableStateOf(false) }
+    var fit by remember { mutableStateOf(false) }
+    if (jumping) {
+        var target by remember { mutableStateOf("") }
+        val n = target.toIntOrNull()?.takeIf { it in 1..count }
+        AlertDialog(
+            onDismissRequest = { jumping = false },
+            text = { OutlinedTextField(target, { target = it }, singleLine = true,
+                label = { Text("Go to page (1 to $count)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)) },
+            confirmButton = { TextButton({ number = n!!; jumping = false }, enabled = n != null) { Text("Go") } })
+    }
     if (picking) ColorPicker({ picking = false }) { c ->
         saved = (listOf(c) + saved).distinct().take(8)
         prefs.edit().putString("colors", saved.joinToString(",")).apply()
@@ -243,20 +258,18 @@ fun Editor(book: File, onBack: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onBack) { Text("Back") }
             listOf("Pen", "Page", "Insert").forEach { FilterChip(tab == it, { tab = it }, { Text(it) }) }
             TextButton({ page.undo() }) { Text("Undo") }
             TextButton({ page.redo() }) { Text("Redo") }
             TextButton({ if (number > 1) number-- }) { Text("<") }
-            Text("$number / $count")
+            TextButton({ jumping = true }) { Text("$number / $count") }
             TextButton({ if (number < count) number++ }) { Text(">") }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             when (tab) {
                 "Pen" -> {
                     listOf(Tool.PEN, Tool.HIGHLIGHTER, Tool.ERASER, Tool.LASSO).forEach {
@@ -275,6 +288,7 @@ fun Editor(book: File, onBack: () -> Unit) {
                 }
                 "Page" -> {
                     TextButton({ grid = true }) { Text("All pages") }
+                    FilterChip(fit, { fit = !fit; page.fitPage = fit }, { Text("Fit whole page") })
                     TextButton({
                         for (n in count downTo number + 1) at(n).renameTo(at(n + 1))
                         newPage(at(number + 1), -1)
@@ -337,7 +351,7 @@ fun ColorPicker(onClose: () -> Unit, onPick: (Long) -> Unit) {
         text = {
             Column {
                 Box(Modifier.fillMaxWidth().height(48.dp).background(Color(color)))
-                listOf("Color" to 360f, "Gaarho" to 1f, "Ujjol" to 1f).forEachIndexed { i, (label, max) ->
+                listOf("Hue" to 360f, "Saturation" to 1f, "Brightness" to 1f).forEachIndexed { i, (label, max) ->
                     Text(label)
                     Slider(hsv[i], { hsv[i] = it; hex = "" }, valueRange = 0f..max)
                 }

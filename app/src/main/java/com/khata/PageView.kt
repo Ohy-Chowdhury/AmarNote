@@ -65,8 +65,8 @@ private fun build(brush: Brush, list: List<P>): Stroke {
     return Stroke(brush, batch)
 }
 enum class Paper { BLANK, RULED, GRID }
-enum class Ratio(val label: String, val h: Float) {
-    A4("A4", 1414f), TALL("3:4", 1333f), SQUARE("1:1", 1000f), WIDE("16:9", 562f)
+enum class Ratio(val label: String, var h: Float) {
+    A4("A4", 1414f), TALL("3:4", 1333f), SQUARE("1:1", 1000f), WIDE("16:9", 562f), SCREEN("Screen", 1600f);
 }
 const val W = 1000f
 
@@ -83,6 +83,8 @@ fun loadBitmap(f: File): Bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createS
 }
 
 class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinishedListener {
+    var fitPage = false
+        set(v) { field = v; zoom = 1f; panX = 0f; panY = 0f; layoutPage() }
     var tool = Tool.PEN
         set(v) { field = v; clearSelection() }
     var smooth = true
@@ -324,6 +326,8 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
     private var beforeErase = listOf<Stroke>()
 
     init {
+        val m = resources.displayMetrics
+        Ratio.SCREEN.h = W * maxOf(m.widthPixels, m.heightPixels) / minOf(m.widthPixels, m.heightPixels)
         addView(dry)
         addView(wet)
         wet.addFinishedStrokesListener(this)
@@ -333,7 +337,7 @@ class PageView(context: Context) : FrameLayout(context), InProgressStrokesFinish
 
     private fun layoutPage() {
         if (width == 0) return
-        val scale = width / W * zoom
+        val scale = (if (fitPage) minOf(width / W, height / pageH) else width / W) * zoom
         val pw = W * scale
         val ph = pageH * scale
         panX = if (pw <= width) (width - pw) / 2 else panX.coerceIn(width - pw, 0f)
